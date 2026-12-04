@@ -4,7 +4,9 @@ import androidx.lifecycle.ViewModelStore
 import com.senecapp.auth.SessionAccount
 import com.senecapp.auth.SessionAuth
 import com.senecapp.auth.SessionRequiredException
+import com.senecapp.data.ApiHttpException
 import com.senecapp.data.ProfileSource
+import com.senecapp.data.SessionProfileCache
 import com.senecapp.data.UserProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +30,7 @@ class SessionViewModelTest {
         var listener: (() -> Unit)? = null
         var reloadError: Exception? = null
         var loginError: Exception? = null
+        var reloads = 0
         var refreshed = 0
         var resets = 0
         override fun account() = current
@@ -36,16 +39,24 @@ class SessionViewModelTest {
             loginError?.let { throw it }
             current = SessionAccount("a", email, true); listener?.invoke()
         }
-        override suspend fun reload() { reloadError?.let { throw it } }
+        override suspend fun reload() { reloads++; reloadError?.let { throw it } }
         override suspend fun refreshToken() { refreshed++ }
         override suspend fun resetPassword(email: String) { resets++ }
         override fun signOut() { current = null; listener?.invoke() }
         fun change(account: SessionAccount?) { current = account; listener?.invoke() }
     }
 
+    private class SavedProfiles : SessionProfileCache {
+        private var entry: Pair<String, UserProfile>? = null
+        override suspend fun read(uid: String) = entry?.takeIf { it.first == uid }?.second
+        override suspend fun save(uid: String, profile: UserProfile) { entry = uid to profile }
+        override suspend fun clear(uid: String) { if (entry?.first == uid) entry = null }
+    }
+
     private fun profile(email: String = "a@uniandes.edu.co") = UserProfile(1, email, null, null, null, emptyList(), false, false)
-    private fun model(auth: Auth, source: ProfileSource = ProfileSource { profile() }): SessionViewModel =
-        SessionViewModel(auth, source).also { store.put("session", it) }
+    private fun model(auth: Auth, source: ProfileSource = ProfileSource { profile() }, cache: SessionProfileCache? = null,
+                      online: () -> Boolean = { true }): SessionViewModel =
+        SessionViewModel(auth, source, cache, online).also { store.put("session", it) }
 
     @Test fun noSessionStartsSignedOut() = runTest(dispatcher) {
         var loads = 0
@@ -178,5 +189,114 @@ class SessionViewModelTest {
         assertTrue(vm.state.message!!.startsWith("If an account exists"))
         assertNull(auth.current)
         assertEquals(SessionPhase.SIGNED_OUT, vm.state.phase)
+    }
+
+    @Test fun validatedProfileCanOpenOfflineThenRevalidatesBeforeRefreshing() = runTest(dispatcher) {
+        val auth = Auth(SessionAccount("a", profile().email, true))
+        val cache = SavedProfiles()
+        val fresh = profile().copy(fullName = "Updated student")
+        val onlineSession = model(auth, cache = cache)
+        advanceUntilIdle(); onlineSession.loadProfile(); advanceUntilIdle()
+        assertEquals(profile(), cache.read("a"))
+
+        var online = false
+        var loads = 0
+        val reopened = model(auth, ProfileSource {
+            assertEquals(2, auth.refreshed)
+            loads++
+            fresh
+        }, cache) { online }
+        advanceUntilIdle()
+        assertEquals(SessionPhase.SIGNED_IN, reopened.state.phase)
+        assertTrue(reopened.state.usingSavedProfile)
+        assertEquals(profile(), reopened.state.profile)
+        assertEquals(1, auth.reloads)
+        reopened.loadProfile(); advanceUntilIdle()
+        assertEquals(0, loads)
+
+        online = true
+        reopened.loadProfile(); advanceUntilIdle()
+        assertEquals(1, loads)
+        assertEquals(2, auth.reloads)
+        assertEquals(fresh, reopened.state.profile)
+        assertEquals(fresh, cache.read("a"))
+        assertFalse(reopened.state.usingSavedProfile)
+    }
+
+    @Test fun offlineCannotOpenProfileForAnotherUidEmailOrUnverifiedAccount() = runTest(dispatcher) {
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        val accounts = listOf(
+            SessionAccount("b", profile().email, true),
+            SessionAccount("a", "b@uniandes.edu.co", true),
+            SessionAccount("a", profile().email, false),
+        )
+        accounts.forEach { account ->
+            val auth = Auth(account).apply { reloadError = IOException() }
+            val vm = model(auth, cache = cache) { false }
+            advanceUntilIdle()
+            assertEquals(SessionPhase.SESSION_ERROR, vm.state.phase)
+            assertNull(vm.state.profile)
+        }
+    }
+
+    @Test fun onlineAuthenticationFailureCannotUseTheSavedProfile() = runTest(dispatcher) {
+        val auth = Auth(SessionAccount("a", profile().email, true)).apply { reloadError = SessionRequiredException() }
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        val vm = model(auth, cache = cache)
+        advanceUntilIdle()
+        assertEquals(SessionPhase.SIGNED_OUT, vm.state.phase)
+        assertNull(vm.state.profile)
+        assertNull(cache.read("a"))
+    }
+
+    @Test fun failedNetworkRevalidationRetainsSavedProfileButRevocationRemovesIt() = runTest(dispatcher) {
+        val auth = Auth(SessionAccount("a", profile().email, true))
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        var online = false
+        val vm = model(auth, ProfileSource { error("Must revalidate before calling /me") }, cache) { online }
+        advanceUntilIdle()
+        online = true
+        auth.reloadError = IOException("Connection lost")
+        vm.loadProfile(); advanceUntilIdle()
+        assertTrue(vm.state.usingSavedProfile)
+        assertEquals(profile(), vm.state.profile)
+        assertFalse(vm.state.busy)
+
+        auth.reloadError = SessionRequiredException()
+        vm.loadProfile(); advanceUntilIdle()
+        assertEquals(SessionPhase.SIGNED_OUT, vm.state.phase)
+        assertNull(vm.state.profile)
+        assertNull(cache.read("a"))
+    }
+
+    @Test fun deniedProfileRevalidationClearsTheSavedCopy() = runTest(dispatcher) {
+        val auth = Auth(SessionAccount("a", profile().email, true))
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        var online = false
+        val vm = model(auth, ProfileSource { throw ApiHttpException(403) }, cache) { online }
+        advanceUntilIdle()
+        online = true
+        vm.loadProfile(); advanceUntilIdle()
+        assertEquals(SessionPhase.PROFILE_ERROR, vm.state.phase)
+        assertNull(vm.state.profile)
+        assertNull(cache.read("a"))
+    }
+
+    @Test fun missingFirebaseSessionCannotOpenTheSavedProfile() = runTest(dispatcher) {
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        val vm = model(Auth(), cache = cache) { false }
+        advanceUntilIdle()
+        assertEquals(SessionPhase.SIGNED_OUT, vm.state.phase)
+        assertNull(vm.state.profile)
+    }
+
+    @Test fun explicitSignOutClearsTheSavedProfile() = runTest(dispatcher) {
+        val auth = Auth(SessionAccount("a", profile().email, true))
+        val cache = SavedProfiles().apply { save("a", profile()) }
+        val vm = model(auth, cache = cache) { false }
+        advanceUntilIdle()
+        vm.signOut(); advanceUntilIdle()
+        assertEquals(SessionPhase.SIGNED_OUT, vm.state.phase)
+        assertNull(cache.read("a"))
     }
 }
