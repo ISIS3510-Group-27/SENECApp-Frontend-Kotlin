@@ -17,13 +17,17 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import com.senecapp.auth.SessionRepository
 import com.senecapp.data.ProfileRepository
+import com.senecapp.data.SavedSessionProfile
 import com.senecapp.data.UserProfile
+import com.senecapp.data.isOnline
+import com.senecapp.data.networkStatus
 import com.senecapp.sensors.AdaptiveContrastPolicy
 import com.senecapp.ui.*
 import androidx.activity.compose.setContent
@@ -33,7 +37,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                SessionViewModel(SessionRepository(application), ProfileRepository()) as T
+                SessionViewModel(SessionRepository(application), ProfileRepository(),
+                    SavedSessionProfile(application.noBackupFilesDir.resolve("session-profile.json")),
+                    isOnline = { isOnline(application) }) as T
         })[SessionViewModel::class.java]
     }
     private val registrationViewModel by lazy { ViewModelProvider(this)[RegistrationViewModel::class.java] }
@@ -93,8 +99,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             SessionPhase.PROFILE_ERROR -> SessionStatus("Could not load your profile", session.error,
                                 onRetry = sessionViewModel::loadProfile, onSignOut = { sessionViewModel.signOut() })
                             SessionPhase.SIGNED_IN -> key(session.uid) {
+                                if (session.usingSavedProfile) {
+                                    LaunchedEffect(session.uid) {
+                                        networkStatus(application).collect { online ->
+                                            if (online) sessionViewModel.loadProfile()
+                                        }
+                                    }
+                                }
                                 ProtectedContent(requireNotNull(session.uid), requireNotNull(session.profile),
-                                    highContrast.value, session.busy, session.error,
+                                    highContrast.value, session.busy, session.error, session.usingSavedProfile,
                                     sessionViewModel::loadProfile, onSignOut = { sessionViewModel.signOut() })
                             }
                         }
@@ -139,7 +152,8 @@ private fun SessionStatus(title: String, error: String? = null, onRetry: (() -> 
 
 @Composable
 private fun ProtectedContent(uid: String, profile: UserProfile, highContrast: Boolean, profileLoading: Boolean,
-                             profileError: String?, onRefreshProfile: () -> Unit, onSignOut: () -> Unit) {
+                             profileError: String?, usingSavedProfile: Boolean,
+                             onRefreshProfile: () -> Unit, onSignOut: () -> Unit) {
     val application = LocalContext.current.applicationContext as Application
     // Requests and account-specific screen state are cleared when this signed-in session closes.
     val owner = remember(uid) { object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() } }
@@ -156,5 +170,14 @@ private fun ProtectedContent(uid: String, profile: UserProfile, highContrast: Bo
             }
         })
     }
-    CampusHomeScreen(uid, profile, highContrast, profileLoading, profileError, onRefreshProfile, onSignOut, provider)
+    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
+        if (usingSavedProfile) {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                InfoNotice("Using your saved session. Reconnect to verify it.")
+            }
+        }
+        Box(Modifier.weight(1f)) {
+            CampusHomeScreen(uid, profile, highContrast, profileLoading, profileError, onRefreshProfile, onSignOut, provider)
+        }
+    }
 }

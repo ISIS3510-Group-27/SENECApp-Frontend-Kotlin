@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
@@ -35,6 +36,8 @@ import com.senecapp.analytics.AnalyticsScreen
 import com.senecapp.analytics.TelemetryScreenEffect
 import com.senecapp.data.Organization
 import com.senecapp.data.GroupRecommendation
+import com.senecapp.data.isOnline
+import com.senecapp.data.networkStatus
 import kotlinx.coroutines.delay
 
 private data class DiscoverPalette(val background: Color, val foreground: Color, val primary: Color,
@@ -73,6 +76,10 @@ fun DiscoverScreen(
         meaningful = organizationsState.items.isNotEmpty() || (!organizationsState.loading && organizationsState.error == null),
         measureLoad = true, loadFailed = organizationsState.error != null)
     val palette = if (highContrast) brightLightPalette else standardPalette
+    val context = LocalContext.current
+    val online by produceState(isOnline(context), context) {
+        networkStatus(context).collect { value = it }
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf<String?>(null) }
     var upcomingOnly by rememberSaveable { mutableStateOf(false) }
@@ -83,6 +90,11 @@ fun DiscoverScreen(
         if (query.isBlank() && category == null && !upcomingOnly && recommendationsState.result == null) onLoadRecommendations()
     }
     Column(Modifier.fillMaxSize().background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        if (!online) {
+            Box(Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) {
+                ViewText("No internet connection. Results may be out of date.", color = palette.accent)
+            }
+        }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
             Header(palette, unreadCount, onNotifications)
             SearchField(query, { query = it }, palette)
